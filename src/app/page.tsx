@@ -281,21 +281,42 @@ export default function RuangBerduaApp() {
         .subscribe();
       instantChannelRef.current = channel;
 
-      // Hanya fetch ulang saat layar HP baru aktif kembali (bukan polling tiap 2.5 detik yang bikin lag!)
-      const onVisible = () => {
-        if (document.visibilityState === "visible") fetchLatest();
+      // Buka tab Chat langsung jika masuk dari notifikasi chat (/?tab=chat)
+      try {
+        const params = new URLSearchParams(window.location.search);
+        if (params.get("tab") === "chat") setTab("chat");
+      } catch {}
+
+      const forceRefresh = () => {
+        lastCloudUpdatedRef.current = "";
+        fetchLatest();
       };
+
+      const onVisible = () => {
+        if (document.visibilityState === "visible") forceRefresh();
+      };
+      const onSwMessage = (ev: MessageEvent) => {
+        if (ev.data?.type === "NOTIF_CLICK") {
+          if (ev.data.tag === "chat") setTab("chat");
+          forceRefresh();
+        }
+      };
+
       document.addEventListener("visibilitychange", onVisible);
+      window.addEventListener("focus", forceRefresh);
+      navigator.serviceWorker?.addEventListener("message", onSwMessage);
 
       return () => {
         if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
         document.removeEventListener("visibilitychange", onVisible);
+        window.removeEventListener("focus", forceRefresh);
+        navigator.serviceWorker?.removeEventListener("message", onSwMessage);
         supabase?.removeChannel(channel);
       };
     }
   }, []);
 
-  const updateState = (updater: (prev: AppState) => AppState) => {
+  const updateState = (updater: (prev: AppState) => AppState, onCloudSaved?: () => void) => {
     setState((prev) => {
       const next = updater(prev);
       const nowIso = new Date().toISOString();
@@ -335,6 +356,7 @@ export default function RuangBerduaApp() {
               } else {
                 setSyncStatus("connected");
                 setSyncErrorMsg("");
+                onCloudSaved?.();
               }
             });
         }
@@ -999,17 +1021,19 @@ export default function RuangBerduaApp() {
                 messages={state.messages || []}
                 stickers={state.stickers || []}
                 onSend={(msg) => {
-                  updateState((s) => ({
-                    ...s,
-                    messages: [...(s.messages || []), msg],
-                  }));
                   const targetRole: PartnerId = me === "p1" ? "p2" : "p1";
                   const preview = msg.isSticker
                     ? "Mengirim stiker"
                     : msg.imageDataUrl && !msg.text
                     ? "Mengirim foto"
                     : msg.text || "Pesan baru";
-                  sendRemotePush(targetRole, `Pesan dari ${myName}`, preview, "chat");
+                  updateState(
+                    (s) => ({
+                      ...s,
+                      messages: [...(s.messages || []), msg],
+                    }),
+                    () => sendRemotePush(targetRole, `Pesan dari ${myName}`, preview, "chat")
+                  );
                 }}
                 onDelete={(id) =>
                   updateState((s) => ({

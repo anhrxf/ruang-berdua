@@ -13,6 +13,8 @@ self.addEventListener("push", (event) => {
   } catch {}
 
   const isCall = data.tag === "call";
+  const targetUrl = isCall ? "/?incoming=1" : data.tag === "chat" ? "/?tab=chat" : "/";
+
   const options = {
     body: data.body || "Ada pesan baru",
     vibrate: isCall
@@ -22,7 +24,7 @@ self.addEventListener("push", (event) => {
     renotify: true,
     silent: false,
     requireInteraction: isCall,
-    data: { url: isCall ? "/?incoming=1" : "/" },
+    data: { url: targetUrl, tag: data.tag || "chat" },
   };
 
   event.waitUntil(self.registration.showNotification(data.title || "Ruang Berdua", options));
@@ -30,16 +32,17 @@ self.addEventListener("push", (event) => {
 
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
-  const targetUrl = (event.notification.data && event.notification.data.url) || "/";
+  const payload = event.notification.data || { url: "/", tag: "chat" };
   event.waitUntil(
     self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clients) => {
       for (const client of clients) {
         if ("focus" in client) {
           client.focus();
+          client.postMessage({ type: "NOTIF_CLICK", tag: payload.tag });
           return;
         }
       }
-      if (self.clients.openWindow) return self.clients.openWindow(targetUrl);
+      if (self.clients.openWindow) return self.clients.openWindow(payload.url || "/");
     })
   );
 });

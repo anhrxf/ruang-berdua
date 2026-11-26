@@ -1,6 +1,6 @@
 "use client";
 import React, { useEffect, useRef, useState } from "react";
-import { Phone, PhoneOff, Mic, MicOff, Video, VideoOff, RefreshCw } from "lucide-react";
+import { Phone, PhoneOff, Mic, MicOff, Video, VideoOff, RefreshCw, Volume2, Volume1, Moon } from "lucide-react";
 import { PartnerId } from "@/lib/types";
 import { supabase } from "@/lib/supabase";
 
@@ -61,6 +61,8 @@ export default function CallOverlay({ me, myName, partnerName, outgoingTrigger, 
   const [facingMode, setFacingMode] = useState<"user" | "environment">("user");
   const [muted, setMuted] = useState(false);
   const [camOff, setCamOff] = useState(false);
+  const [loudSpeaker, setLoudSpeaker] = useState(false);
+  const [earBlackout, setEarBlackout] = useState(false);
   const [seconds, setSeconds] = useState(0);
   const [callErr, setCallErr] = useState("");
   const [hasRemoteStream, setHasRemoteStream] = useState(false);
@@ -114,6 +116,8 @@ export default function CallOverlay({ me, myName, partnerName, outgoingTrigger, 
     setHasRemoteStream(false);
     setMuted(false);
     setCamOff(false);
+    setLoudSpeaker(false);
+    setEarBlackout(false);
     setFacingMode("user");
     setSeconds(0);
     setCallErr("");
@@ -275,6 +279,13 @@ export default function CallOverlay({ me, myName, partnerName, outgoingTrigger, 
       supabase?.removeChannel(ch);
     };
   }, [me, myName]);
+
+  // Atur volume Speaker (100%) vs Mode Pelan dekat kuping (28%)
+  useEffect(() => {
+    const vol = loudSpeaker ? 1.0 : 0.28;
+    if (remoteAudioRef.current) remoteAudioRef.current.volume = vol;
+    if (remoteVideoRef.current) remoteVideoRef.current.volume = vol;
+  }, [loudSpeaker, status, hasRemoteStream]);
 
   // Re-attach streams whenever UI renders or remote stream arrives
   useEffect(() => {
@@ -498,9 +509,34 @@ export default function CallOverlay({ me, myName, partnerName, outgoingTrigger, 
                 muted ? "bg-white text-zinc-900" : "bg-white/15 text-white hover:bg-white/25"
               }`}
               aria-label="Mute mikrofon"
+              title={muted ? "Unmute" : "Mute"}
             >
               {muted ? <MicOff className="h-5 w-5" /> : <Mic className="h-5 w-5" />}
             </button>
+
+            <button
+              type="button"
+              onClick={() => setLoudSpeaker((v) => !v)}
+              className={`flex h-12 w-12 items-center justify-center rounded-full transition active:scale-90 ${
+                loudSpeaker ? "bg-white text-zinc-900" : "bg-white/15 text-white hover:bg-white/25"
+              }`}
+              aria-label="Mode Speaker"
+              title={loudSpeaker ? "Loud Speaker (Aktif)" : "Mode Pelan (Dekat Kuping)"}
+            >
+              {loudSpeaker ? <Volume2 className="h-5 w-5" /> : <Volume1 className="h-5 w-5" />}
+            </button>
+
+            {callType === "audio" && (
+              <button
+                type="button"
+                onClick={() => setEarBlackout(true)}
+                className="flex h-12 w-12 items-center justify-center rounded-full bg-white/15 text-white transition active:scale-90 hover:bg-white/25"
+                aria-label="Gelapkan layar saat dekat kuping"
+                title="Mode Kuping (Gelapkan Layar)"
+              >
+                <Moon className="h-5 w-5" />
+              </button>
+            )}
 
             {callType === "video" && (
               <>
@@ -537,6 +573,17 @@ export default function CallOverlay({ me, myName, partnerName, outgoingTrigger, 
           </>
         )}
       </div>
+
+      {/* Mode Layar Gelap Anti-Kepencet Pipi (ketuk 2x untuk nyalakan layar lagi) */}
+      {earBlackout && (
+        <div
+          onDoubleClick={() => setEarBlackout(false)}
+          className="fixed inset-0 z-[60] flex flex-col items-center justify-center bg-black text-center text-zinc-600 select-none"
+        >
+          <p className="text-xs">Layar terkunci (mode dekat kuping)</p>
+          <p className="mt-1 text-[11px] text-zinc-700">Ketuk 2 kali untuk menyalakan layar</p>
+        </div>
+      )}
     </div>
   );
 }
