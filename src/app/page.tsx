@@ -126,6 +126,7 @@ export default function RuangBerduaApp() {
     isSupabaseConfigured ? "connecting" : "local"
   );
   const [syncErrorMsg, setSyncErrorMsg] = useState("");
+  const [pushDiag, setPushDiag] = useState("");
   const [tab, setTab] = useState<TabId>("home");
   const [toast, setToast] = useState("");
   const [notifEnabled, setNotifEnabled] = useState(false);
@@ -224,28 +225,24 @@ export default function RuangBerduaApp() {
         });
       };
 
-      const fetchLatest = async () => {
-        try {
-          const { data, error } = await supabase!
-            .from("couple_rooms")
-            .select("payload")
-            .eq("room_code", ROOM_CODE)
-            .maybeSingle();
-
-          if (error) {
-            setSyncStatus("error");
-            setSyncErrorMsg(error.message);
-            return;
-          }
-          setSyncStatus("connected");
-          setSyncErrorMsg("");
-          if (data?.payload && Object.keys(data.payload).length > 0) {
-            applyCloudPayload(data.payload);
-          }
-        } catch (err: any) {
-          setSyncStatus("error");
-          setSyncErrorMsg(err?.message || "Gagal konek ke Supabase (cek URL/jaringan)");
-        }
+      const fetchLatest = () => {
+        supabase!
+          .from("couple_rooms")
+          .select("payload")
+          .eq("room_code", ROOM_CODE)
+          .maybeSingle()
+          .then(({ data, error }) => {
+            if (error) {
+              setSyncStatus("error");
+              setSyncErrorMsg(error.message);
+              return;
+            }
+            setSyncStatus("connected");
+            setSyncErrorMsg("");
+            if (data?.payload && Object.keys(data.payload).length > 0) {
+              applyCloudPayload(data.payload);
+            }
+          });
       };
 
       fetchLatest();
@@ -402,13 +399,19 @@ export default function RuangBerduaApp() {
     }
   }, [state.messages, hydrated, unlocked, me, tab, state.profile.p1Name, state.profile.p2Name]);
 
-  const subscribeWebPush = async (role: PartnerId) => {
+  const subscribeWebPush = async (role: PartnerId): Promise<string> => {
     try {
-      if (typeof window === "undefined" || !("serviceWorker" in navigator) || !("PushManager" in window)) return;
+      if (typeof window === "undefined") return "Bukan di browser";
+      if (!("serviceWorker" in navigator) || !("PushManager" in window)) {
+        return "Browser belum support Push (di iPhone wajib Add to Home Screen dulu)";
+      }
+      const vapidPublic = process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY || "";
+      if (!vapidPublic) return "NEXT_PUBLIC_VAPID_PUBLIC_KEY belum kebaca (Redeploy Vercel)";
+      if (!supabase) return "Supabase belum terkonfigurasi";
+
       const reg = await navigator.serviceWorker.register("/sw.js");
       await navigator.serviceWorker.ready;
-      const vapidPublic = process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY || "";
-      if (!vapidPublic || !supabase) return;
+
       let sub = await reg.pushManager.getSubscription();
       if (!sub) {
         sub = await reg.pushManager.subscribe({
@@ -416,13 +419,16 @@ export default function RuangBerduaApp() {
           applicationServerKey: urlBase64ToUint8Array(vapidPublic),
         });
       }
-      await supabase.from("push_subscriptions").upsert({
+
+      const { error } = await supabase.from("push_subscriptions").upsert({
         role,
         subscription: sub.toJSON(),
         updated_at: new Date().toISOString(),
       });
-    } catch (err) {
-      console.error("Web Push subscribe error:", err);
+      if (error) return `Gagal simpan push ke Supabase: ${error.message}`;
+      return "OK";
+    } catch (err: any) {
+      return `Push error: ${err?.message || String(err)}`;
     }
   };
 
@@ -439,20 +445,22 @@ export default function RuangBerduaApp() {
       return;
     }
     if (Notification.permission === "granted") {
-      await subscribeWebPush(me);
-      setNotifEnabled(true);
+      const res = await subscribeWebPush(me);
+      setNotifEnabled(res === "OK");
+      setPushDiag(res === "OK" ? `Push aktif untuk ${myName}` : res);
       playChime();
       try { navigator.vibrate?.(120); } catch {}
-      notify("Notifikasi aktif & tersambung ke HP ini!");
+      notify(res === "OK" ? `Push aktif & tersimpan untuk ${myName}!` : res);
       return;
     }
     const perm = await Notification.requestPermission();
     if (perm === "granted") {
-      setNotifEnabled(true);
-      await subscribeWebPush(me);
+      const res = await subscribeWebPush(me);
+      setNotifEnabled(res === "OK");
+      setPushDiag(res === "OK" ? `Push aktif untuk ${myName}` : res);
       playChime();
       try { navigator.vibrate?.(120); } catch {}
-      notify("Notifikasi chat & background push aktif!");
+      notify(res === "OK" ? `Push aktif untuk ${myName}!` : res);
     } else {
       notify("Izin notifikasi ditolak di pengaturan browser.");
     }
@@ -1991,6 +1999,43 @@ export default function RuangBerduaApp() {
                 {syncStatus === "local" && (
                   <div className="mt-1">Tambahkan NEXT_PUBLIC_SUPABASE_URL &amp; NEXT_PUBLIC_SUPABASE_ANON_KEY di Vercel lalu Redeploy.</div>
                 )}
+                <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-black/10 pt-2">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      setPushDiag("Mengirim tes push...");
+                      const subRes = await subscribeWebPush(me);
+                      if (subRes !== "OK") {
+                        setPushDiag(subRes);
+                        return;
+                      }
+                      try {
+                        const r = await fetch("/api/push", {
+                          method: "POST",
+                          headers: { "Content-Type": "application/json" },
+                          body: JSON.stringify({
+                            targetRole: me,
+                            title: "Tes Notifikasi Ruang Berdua",
+                            body: `Push background aktif di HP ${myName}!`,
+                            tag: "test-" + Date.now(),
+                          }),
+                        });
+                        const data = await r.json();
+                        if (data.ok) {
+                          setPushDiag("Berhasil! Notifikasi push terkirim ke HP ini.");
+                        } else {
+                          setPushDiag(`Gagal kirim push: ${data.reason || data.error || "Unknown error"}`);
+                        }
+                      } catch (e: any) {
+                        setPushDiag(`Gagal panggil /api/push: ${e?.message || e}`);
+                      }
+                    }}
+                    className="rounded-full bg-zinc-900 px-3 py-1 text-[10px] font-semibold text-white hover:bg-orange-600"
+                  >
+                    Tes Push ke HP Ini
+                  </button>
+                  {pushDiag && <span className="font-mono text-[10px]">{pushDiag}</span>}
+                </div>
               </div>
 
               <form
