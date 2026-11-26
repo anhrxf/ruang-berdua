@@ -93,6 +93,26 @@ function playChime() {
   } catch {}
 }
 
+
+function urlBase64ToUint8Array(base64String: string) {
+  const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+  const rawData = window.atob(base64);
+  const outputArray = new Uint8Array(rawData.length);
+  for (let i = 0; i < rawData.length; ++i) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
+
+function sendRemotePush(targetRole: PartnerId, title: string, body: string, tag = "chat") {
+  fetch("/api/push", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ targetRole, title, body, tag }),
+  }).catch(() => {});
+}
+
 export default function RuangBerduaApp() {
   const [state, setState] = useState<AppState>(INITIAL_STATE);
   const [hydrated, setHydrated] = useState(false);
@@ -378,22 +398,57 @@ export default function RuangBerduaApp() {
     }
   }, [state.messages, hydrated, unlocked, me, tab, state.profile.p1Name, state.profile.p2Name]);
 
+  const subscribeWebPush = async (role: PartnerId) => {
+    try {
+      if (typeof window === "undefined" || !("serviceWorker" in navigator) || !("PushManager" in window)) return;
+      const reg = await navigator.serviceWorker.register("/sw.js");
+      await navigator.serviceWorker.ready;
+      const vapidPublic = process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY || "";
+      if (!vapidPublic || !supabase) return;
+      let sub = await reg.pushManager.getSubscription();
+      if (!sub) {
+        sub = await reg.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64ToUint8Array(vapidPublic),
+        });
+      }
+      await supabase.from("push_subscriptions").upsert({
+        role,
+        subscription: sub.toJSON(),
+        updated_at: new Date().toISOString(),
+      });
+    } catch (err) {
+      console.error("Web Push subscribe error:", err);
+    }
+  };
+
+  useEffect(() => {
+    if (unlocked && notifEnabled) {
+      subscribeWebPush(me);
+    }
+  }, [unlocked, notifEnabled, me]);
+
   const toggleNotifications = async () => {
+    unlockAudio();
     if (typeof window === "undefined" || !("Notification" in window)) {
       notify("Browser ini belum mendukung notifikasi sistem.");
       return;
     }
     if (Notification.permission === "granted") {
-      setNotifEnabled((v) => !v);
+      await subscribeWebPush(me);
+      setNotifEnabled(true);
       playChime();
-      notify(notifEnabled ? "Notifikasi popup dimatikan sementara." : "Notifikasi aktif!");
+      try { navigator.vibrate?.(120); } catch {}
+      notify("Notifikasi aktif & tersambung ke HP ini!");
       return;
     }
     const perm = await Notification.requestPermission();
     if (perm === "granted") {
       setNotifEnabled(true);
+      await subscribeWebPush(me);
       playChime();
-      notify("Notifikasi chat aktif!");
+      try { navigator.vibrate?.(120); } catch {}
+      notify("Notifikasi chat & background push aktif!");
     } else {
       notify("Izin notifikasi ditolak di pengaturan browser.");
     }
@@ -631,6 +686,7 @@ export default function RuangBerduaApp() {
                         },
                       }));
                       notify(`Berhasil nyolek ${partnerName}!`);
+                      sendRemotePush(me === "p1" ? "p2" : "p1", "Colek!", `${myName} baru aja nyolek kamu!`, "nudge");
                     }}
                     className={`inline-flex items-center gap-1.5 ${btnAccent}`}
                   >
@@ -888,12 +944,19 @@ export default function RuangBerduaApp() {
                 p2Name={state.profile.p2Name}
                 messages={state.messages || []}
                 stickers={state.stickers || []}
-                onSend={(msg) =>
+                onSend={(msg) => {
                   updateState((s) => ({
                     ...s,
                     messages: [...(s.messages || []), msg],
-                  }))
-                }
+                  }));
+                  const targetRole: PartnerId = me === "p1" ? "p2" : "p1";
+                  const preview = msg.isSticker
+                    ? "Mengirim stiker"
+                    : msg.imageDataUrl && !msg.text
+                    ? "Mengirim foto"
+                    : msg.text || "Pesan baru";
+                  sendRemotePush(targetRole, `Pesan dari ${myName}`, preview, "chat");
+                }}
                 onDelete={(id) =>
                   updateState((s) => ({
                     ...s,
@@ -913,7 +976,15 @@ export default function RuangBerduaApp() {
                     stickers: (s.stickers || []).filter((x) => x.id !== id),
                   }))
                 }
-                onStartCall={(type) => setOutgoingCall({ id: Date.now(), type })}
+                onStartCall={(type) => {
+                  setOutgoingCall({ id: Date.now(), type });
+                  sendRemotePush(
+                    me === "p1" ? "p2" : "p1",
+                    type === "video" ? "Video Call Masuk" : "Telepon Masuk",
+                    `${myName} memanggil kamu...`,
+                    "call"
+                  );
+                }}
               />
             </div>
           )}

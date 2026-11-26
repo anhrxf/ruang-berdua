@@ -17,14 +17,21 @@ const serif = Instrument_Serif({
 
 export const metadata: Metadata = {
   title: "Ruang Berdua",
-  description: "Private couple space untuk status, jalan, kenangan, main, dan rencana bareng.",
+  description: "Private couple space untuk status, chat, jalan, kenangan, main, dan rencana bareng.",
   manifest: "/manifest.json",
+  appleWebApp: {
+    capable: true,
+    statusBarStyle: "default",
+    title: "Ruang Berdua",
+  },
 };
 
 export const viewport: Viewport = {
   themeColor: "#FBF9F6",
   width: "device-width",
   initialScale: 1,
+  maximumScale: 1,
+  userScalable: false,
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
