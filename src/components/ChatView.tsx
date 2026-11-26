@@ -342,6 +342,24 @@ export default function ChatView({
           messages.map((m) => {
             const isMine = m.sender === me;
             const senderName = m.sender === "p1" ? p1Name : p2Name;
+            if (m.text && m.text.startsWith("[CALL]")) {
+              const label = m.text.replace("[CALL]", "").trim();
+              const isMissed = label.toLowerCase().includes("tidak terjawab");
+              return (
+                <div key={m.id} className="flex justify-center my-1">
+                  <div className={`inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-[11px] font-semibold shadow-sm ${
+                    isMissed
+                      ? "border-orange-200 bg-orange-50 text-orange-700"
+                      : "border-emerald-200 bg-emerald-50 text-emerald-800"
+                  }`}>
+                    {label.toLowerCase().includes("video") ? <Video className="h-3.5 w-3.5" /> : <Phone className="h-3.5 w-3.5" />}
+                    <span>{senderName}: {label}</span>
+                    <span className="font-normal opacity-75">&middot; {m.timeLabel}</span>
+                  </div>
+                </div>
+              );
+            }
+
             return (
               <div key={m.id} className={`flex flex-col ${isMine ? "items-end" : "items-start"}`}>
                 {m.isSticker && m.imageDataUrl ? (

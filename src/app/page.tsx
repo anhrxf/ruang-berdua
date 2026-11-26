@@ -135,6 +135,9 @@ export default function RuangBerduaApp() {
   const [outgoingCall, setOutgoingCall] = useState<{ id: number; type: CallType } | null>(null);
   const lastMsgIdRef = useRef<string | null>(null);
   const initializedMsgRef = useRef(false);
+  const instantChannelRef = useRef<any>(null);
+  const lastCloudUpdatedRef = useRef<string>("");
+  const saveTimerRef = useRef<any>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   // Settings form (khusus role yang sedang login)
@@ -216,57 +219,76 @@ export default function RuangBerduaApp() {
     setHydrated(true);
 
     if (isSupabaseConfigured && supabase) {
-      const applyCloudPayload = (cloudRaw: any) => {
+      const persistLocalAsync = (data: AppState) => {
+        if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = setTimeout(() => {
+          try {
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+          } catch {}
+        }, 120);
+      };
+
+      const applyCloudPayload = (cloudRaw: any, updatedAt?: string) => {
         if (!cloudRaw || Object.keys(cloudRaw).length === 0) return;
+        if (updatedAt && updatedAt === lastCloudUpdatedRef.current) return;
+        if (updatedAt) lastCloudUpdatedRef.current = updatedAt;
         setState((prev) => {
           const merged = normalizeState({ ...prev, ...cloudRaw });
-          try { localStorage.setItem(STORAGE_KEY, JSON.stringify(merged)); } catch {}
+          persistLocalAsync(merged);
           return merged;
         });
       };
 
-      const fetchLatest = () => {
-        supabase!
-          .from("couple_rooms")
-          .select("payload")
-          .eq("room_code", ROOM_CODE)
-          .maybeSingle()
-          .then(({ data, error }) => {
-            if (error) {
-              setSyncStatus("error");
-              setSyncErrorMsg(error.message);
-              return;
-            }
-            setSyncStatus("connected");
-            setSyncErrorMsg("");
-            if (data?.payload && Object.keys(data.payload).length > 0) {
-              applyCloudPayload(data.payload);
-            }
-          });
+      const fetchLatest = async () => {
+        try {
+          const { data, error } = await supabase!
+            .from("couple_rooms")
+            .select("payload, updated_at")
+            .eq("room_code", ROOM_CODE)
+            .maybeSingle();
+          if (error) {
+            setSyncStatus("error");
+            setSyncErrorMsg(error.message);
+            return;
+          }
+          setSyncStatus("connected");
+          setSyncErrorMsg("");
+          if (data?.payload && Object.keys(data.payload).length > 0) {
+            applyCloudPayload(data.payload, data.updated_at);
+          }
+        } catch (err: any) {
+          setSyncStatus("error");
+          setSyncErrorMsg(err?.message || "Gagal konek ke Supabase");
+        }
       };
 
       fetchLatest();
 
       const channel = supabase
-        .channel("couple_room_sync")
+        .channel("couple_room_sync", { config: { broadcast: { self: false } } })
+        .on("broadcast", { event: "instant_state" }, ({ payload }: any) => {
+          setSyncStatus("connected");
+          if (payload?.state) applyCloudPayload(payload.state, payload.updatedAt);
+        })
         .on(
           "postgres_changes",
           { event: "*", schema: "public", table: "couple_rooms", filter: `room_code=eq.${ROOM_CODE}` },
           (payload: any) => {
             setSyncStatus("connected");
-            if (payload.new?.payload) applyCloudPayload(payload.new.payload);
+            if (payload.new?.payload) applyCloudPayload(payload.new.payload, payload.new.updated_at);
           }
         )
         .subscribe();
+      instantChannelRef.current = channel;
 
-      const intervalId = setInterval(fetchLatest, 3500);
+      // Hanya fetch ulang saat layar HP baru aktif kembali (bukan polling tiap 2.5 detik yang bikin lag!)
       const onVisible = () => {
         if (document.visibilityState === "visible") fetchLatest();
       };
       document.addEventListener("visibilitychange", onVisible);
 
       return () => {
-        clearInterval(intervalId);
+        if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
         document.removeEventListener("visibilitychange", onVisible);
         supabase?.removeChannel(channel);
       };
@@ -276,28 +298,48 @@ export default function RuangBerduaApp() {
   const updateState = (updater: (prev: AppState) => AppState) => {
     setState((prev) => {
       const next = updater(prev);
-      try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-      } catch {}
-      if (isSupabaseConfigured && supabase) {
-        supabase
-          .from("couple_rooms")
-          .upsert({
-            room_code: ROOM_CODE,
-            pin_code: next.p1Pin || "1111",
-            payload: next,
-            updated_at: new Date().toISOString(),
-          })
-          .then(({ error }) => {
-            if (error) {
-              setSyncStatus("error");
-              setSyncErrorMsg(error.message);
-            } else {
-              setSyncStatus("connected");
-              setSyncErrorMsg("");
+      const nowIso = new Date().toISOString();
+      lastCloudUpdatedRef.current = nowIso;
+
+      // Jalankan simpan localStorage & sync di background agar klik tombol 100% instan tanpa lag!
+      setTimeout(() => {
+        try {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+        } catch {}
+
+        if (isSupabaseConfigured && supabase) {
+          // Broadcast langsung hanya jika ukuran payload ringan (<250KB); kalau besar (banyak foto) biar lewat DB realtime
+          try {
+            const approxSize = JSON.stringify(next).length;
+            if (approxSize < 250000) {
+              instantChannelRef.current?.send({
+                type: "broadcast",
+                event: "instant_state",
+                payload: { state: next, updatedAt: nowIso },
+              });
             }
-          });
-      }
+          } catch {}
+
+          supabase
+            .from("couple_rooms")
+            .upsert({
+              room_code: ROOM_CODE,
+              pin_code: next.p1Pin || "1111",
+              payload: next,
+              updated_at: nowIso,
+            })
+            .then(({ error }) => {
+              if (error) {
+                setSyncStatus("error");
+                setSyncErrorMsg(error.message);
+              } else {
+                setSyncStatus("connected");
+                setSyncErrorMsg("");
+              }
+            });
+        }
+      }, 0);
+
       return next;
     });
   };
@@ -405,12 +447,7 @@ export default function RuangBerduaApp() {
       if (!("serviceWorker" in navigator) || !("PushManager" in window)) {
         return "Browser belum support Push (di iPhone wajib Add to Home Screen dulu)";
       }
-      let vapidPublic = process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY || "";
-      if (!vapidPublic) {
-        const r = await fetch("/api/push");
-        const d = await r.json();
-        vapidPublic = d.publicKey || "";
-      }
+      const vapidPublic = process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY || "";
       if (!vapidPublic) return "NEXT_PUBLIC_VAPID_PUBLIC_KEY belum kebaca (Redeploy Vercel)";
       if (!supabase) return "Supabase belum terkonfigurasi";
 
@@ -2121,6 +2158,22 @@ export default function RuangBerduaApp() {
           partnerName={partnerName}
           outgoingTrigger={outgoingCall}
           onClearTrigger={() => setOutgoingCall(null)}
+          onCallLog={({ callType, answered, durationSec }) => {
+            const kind = callType === "video" ? "Video Call" : "Voice Call";
+            const mins = String(Math.floor(durationSec / 60)).padStart(2, "0");
+            const secs = String(durationSec % 60).padStart(2, "0");
+            const summary = answered
+              ? `[CALL] ${kind} (${mins}:${secs})`
+              : `[CALL] ${kind} tidak terjawab`;
+            const now = new Date().toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit" });
+            updateState((s) => ({
+              ...s,
+              messages: [
+                ...(s.messages || []),
+                { id: "call-" + Date.now(), sender: me, text: summary, timeLabel: now },
+              ],
+            }));
+          }}
         />
 
         {/* Toast */}
