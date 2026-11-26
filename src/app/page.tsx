@@ -1,5 +1,5 @@
 "use client";
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   Home,
   Compass,
@@ -25,6 +25,8 @@ import {
   ChevronUp,
   LogOut,
   MessageCircle,
+  Bell,
+  BellOff,
 } from "lucide-react";
 import { AppState, PartnerId } from "@/lib/types";
 import { INITIAL_STATE, QUESTION_BANK } from "@/lib/defaultData";
@@ -53,6 +55,27 @@ function initials(name: string): string {
   return (name.trim().slice(0, 2) || "RB").toUpperCase();
 }
 
+
+function playChime() {
+  try {
+    const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(660, now);
+    osc.frequency.setValueAtTime(880, now + 0.09);
+    gain.gain.setValueAtTime(0.08, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.3);
+  } catch {}
+}
+
 export default function RuangBerduaApp() {
   const [state, setState] = useState<AppState>(INITIAL_STATE);
   const [hydrated, setHydrated] = useState(false);
@@ -63,6 +86,11 @@ export default function RuangBerduaApp() {
   const [loginRole, setLoginRole] = useState<PartnerId>("p1");
   const [tab, setTab] = useState<TabId>("home");
   const [toast, setToast] = useState("");
+  const [notifEnabled, setNotifEnabled] = useState(false);
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [incomingBanner, setIncomingBanner] = useState<{ sender: string; text: string } | null>(null);
+  const lastMsgIdRef = useRef<string | null>(null);
+  const initializedMsgRef = useRef(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   // Settings form (khusus role yang sedang login)
@@ -138,31 +166,56 @@ export default function RuangBerduaApp() {
     setHydrated(true);
 
     if (isSupabaseConfigured && supabase) {
-      supabase
-        .from("couple_rooms")
-        .select("payload")
-        .eq("room_code", ROOM_CODE)
-        .maybeSingle()
-        .then(({ data }) => {
-          if (data?.payload && Object.keys(data.payload).length > 0) {
-            setState((prev) => ({ ...prev, ...data.payload }));
-          }
-        });
+      const fetchLatest = () => {
+        supabase!
+          .from("couple_rooms")
+          .select("payload")
+          .eq("room_code", ROOM_CODE)
+          .maybeSingle()
+          .then(({ data, error }) => {
+            if (error) {
+              console.error("Supabase fetch error:", error.message);
+              return;
+            }
+            if (data?.payload && Object.keys(data.payload).length > 0) {
+              setState((prev) => {
+                const merged = { ...prev, ...data.payload };
+                try { localStorage.setItem(STORAGE_KEY, JSON.stringify(merged)); } catch {}
+                return merged;
+              });
+            }
+          });
+      };
+
+      fetchLatest();
 
       const channel = supabase
         .channel("couple_room_sync")
         .on(
           "postgres_changes",
-          { event: "UPDATE", schema: "public", table: "couple_rooms", filter: `room_code=eq.${ROOM_CODE}` },
+          { event: "*", schema: "public", table: "couple_rooms", filter: `room_code=eq.${ROOM_CODE}` },
           (payload: any) => {
             if (payload.new?.payload) {
-              setState((prev) => ({ ...prev, ...payload.new.payload }));
+              setState((prev) => {
+                const merged = { ...prev, ...payload.new.payload };
+                try { localStorage.setItem(STORAGE_KEY, JSON.stringify(merged)); } catch {}
+                return merged;
+              });
             }
           }
         )
         .subscribe();
 
+      // Fallback polling ringan tiap 4 detik + saat layar HP aktif lagi
+      const intervalId = setInterval(fetchLatest, 4000);
+      const onVisible = () => {
+        if (document.visibilityState === "visible") fetchLatest();
+      };
+      document.addEventListener("visibilitychange", onVisible);
+
       return () => {
+        clearInterval(intervalId);
+        document.removeEventListener("visibilitychange", onVisible);
         supabase?.removeChannel(channel);
       };
     }
@@ -175,12 +228,17 @@ export default function RuangBerduaApp() {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
       } catch {}
       if (isSupabaseConfigured && supabase) {
-        supabase.from("couple_rooms").upsert({
-          room_code: ROOM_CODE,
-          pin_code: next.p1Pin || "1111",
-          payload: next,
-          updated_at: new Date().toISOString(),
-        });
+        supabase
+          .from("couple_rooms")
+          .upsert({
+            room_code: ROOM_CODE,
+            pin_code: next.p1Pin || "1111",
+            payload: next,
+            updated_at: new Date().toISOString(),
+          })
+          .then(({ error }) => {
+            if (error) console.error("Supabase sync error:", error.message);
+          });
       }
       return next;
     });
@@ -207,6 +265,90 @@ export default function RuangBerduaApp() {
           setPinInput("");
         }, 180);
       }
+    }
+  };
+
+
+  // Check saved notification permission on load
+  useEffect(() => {
+    if (typeof window !== "undefined" && "Notification" in window) {
+      setNotifEnabled(Notification.permission === "granted");
+    }
+  }, []);
+
+  // Reset unread count when user opens Chat tab
+  useEffect(() => {
+    if (tab === "chat") {
+      setUnreadCount(0);
+      setIncomingBanner(null);
+      if (typeof document !== "undefined") document.title = "Ruang Berdua";
+    }
+  }, [tab]);
+
+  // Detect new incoming messages from partner and fire active notifications
+  useEffect(() => {
+    const msgs = state.messages || [];
+    if (!initializedMsgRef.current) {
+      if (hydrated) {
+        lastMsgIdRef.current = msgs.length > 0 ? msgs[msgs.length - 1].id : null;
+        initializedMsgRef.current = true;
+      }
+      return;
+    }
+    if (msgs.length === 0) return;
+    const latest = msgs[msgs.length - 1];
+    if (latest.id !== lastMsgIdRef.current) {
+      lastMsgIdRef.current = latest.id;
+      if (unlocked && latest.sender !== me) {
+        const senderLabel = latest.sender === "p1" ? state.profile.p1Name : state.profile.p2Name;
+        const preview = latest.isSticker
+          ? "Mengirim stiker"
+          : latest.imageDataUrl && !latest.text
+          ? "Mengirim foto"
+          : latest.text || "Pesan baru";
+
+        playChime();
+        try { navigator.vibrate?.(120); } catch {}
+
+        if (tab !== "chat") {
+          setUnreadCount((c) => {
+            const next = c + 1;
+            if (typeof document !== "undefined") document.title = `(${next}) Ruang Berdua`;
+            return next;
+          });
+          setIncomingBanner({ sender: senderLabel, text: preview });
+          setTimeout(() => setIncomingBanner(null), 5000);
+        }
+
+        if (typeof window !== "undefined" && "Notification" in window && Notification.permission === "granted") {
+          if (document.visibilityState !== "visible" || tab !== "chat") {
+            try {
+              new Notification(`Pesan dari ${senderLabel}`, { body: preview });
+            } catch {}
+          }
+        }
+      }
+    }
+  }, [state.messages, hydrated, unlocked, me, tab, state.profile.p1Name, state.profile.p2Name]);
+
+  const toggleNotifications = async () => {
+    if (typeof window === "undefined" || !("Notification" in window)) {
+      notify("Browser ini belum mendukung notifikasi sistem.");
+      return;
+    }
+    if (Notification.permission === "granted") {
+      setNotifEnabled((v) => !v);
+      playChime();
+      notify(notifEnabled ? "Notifikasi popup dimatikan sementara." : "Notifikasi aktif!");
+      return;
+    }
+    const perm = await Notification.requestPermission();
+    if (perm === "granted") {
+      setNotifEnabled(true);
+      playChime();
+      notify("Notifikasi chat aktif!");
+    } else {
+      notify("Izin notifikasi ditolak di pengaturan browser.");
     }
   };
 
@@ -326,6 +468,19 @@ export default function RuangBerduaApp() {
             </div>
             <button
               type="button"
+              onClick={toggleNotifications}
+              className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full border shadow-sm transition active:scale-95 ${
+                notifEnabled
+                  ? "border-orange-600 bg-orange-50 text-orange-600"
+                  : "border-stone-200 bg-white text-zinc-500 hover:bg-stone-100 hover:text-zinc-900"
+              }`}
+              aria-label="Aktifkan notifikasi chat"
+              title={notifEnabled ? "Notifikasi aktif" : "Aktifkan notifikasi chat"}
+            >
+              {notifEnabled ? <Bell className="h-3.5 w-3.5" /> : <BellOff className="h-3.5 w-3.5" />}
+            </button>
+            <button
+              type="button"
               onClick={() => {
                 setEditMyName(myName);
                 setEditOldPin("");
@@ -354,6 +509,26 @@ export default function RuangBerduaApp() {
             </button>
           </div>
         </header>
+
+        {/* Incoming Chat Notification Banner */}
+        {incomingBanner && (
+          <button
+            type="button"
+            onClick={() => {
+              setTab("chat");
+              setIncomingBanner(null);
+            }}
+            className="animate-pop mx-5 mt-3 flex items-center justify-between gap-3 rounded-2xl bg-zinc-900 px-4 py-3 text-left text-xs text-white shadow-lg"
+          >
+            <div className="min-w-0">
+              <div className="font-bold text-orange-400">Pesan baru dari {incomingBanner.sender}</div>
+              <div className="mt-0.5 truncate text-zinc-200">{incomingBanner.text}</div>
+            </div>
+            <span className="shrink-0 rounded-full bg-orange-600 px-3 py-1 text-[11px] font-semibold text-white">
+              Buka
+            </span>
+          </button>
+        )}
 
         {/* Main Content */}
         <main className="flex-1 space-y-5 px-5 pt-4">
@@ -1614,7 +1789,14 @@ export default function RuangBerduaApp() {
                     active ? "bg-zinc-900 text-white" : "text-zinc-500 hover:text-zinc-900"
                   }`}
                 >
-                  <Icon className="h-4 w-4" />
+                  <span className="relative">
+                    <Icon className="h-4 w-4" />
+                    {id === "chat" && unreadCount > 0 && (
+                      <span className="absolute -right-2 -top-1.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-orange-600 px-1 text-[9px] font-bold text-white">
+                        {unreadCount > 9 ? "9+" : unreadCount}
+                      </span>
+                    )}
+                  </span>
                   <span>{label}</span>
                 </button>
               );
