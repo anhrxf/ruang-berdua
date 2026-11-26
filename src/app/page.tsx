@@ -27,6 +27,10 @@ import {
   MessageCircle,
   Bell,
   BellOff,
+  Eye,
+  EyeOff,
+  Mail,
+  RefreshCw,
 } from "lucide-react";
 import { AppState, PartnerId } from "@/lib/types";
 import { INITIAL_STATE, QUESTION_BANK } from "@/lib/defaultData";
@@ -38,6 +42,7 @@ import ChatView from "@/components/ChatView";
 type TabId = "home" | "chat" | "explore" | "memories" | "play" | "goals";
 
 const STORAGE_KEY = "ruang_berdua_state_v2";
+const SESSION_KEY = "ruang_berdua_session_v1";
 const ROOM_CODE = "ruang-utama";
 
 function daysUntil(dateStr: string): number {
@@ -80,10 +85,15 @@ export default function RuangBerduaApp() {
   const [state, setState] = useState<AppState>(INITIAL_STATE);
   const [hydrated, setHydrated] = useState(false);
   const [unlocked, setUnlocked] = useState(false);
-  const [pinInput, setPinInput] = useState("");
-  const [pinError, setPinError] = useState("");
+  const [emailInput, setEmailInput] = useState("");
+  const [passInput, setPassInput] = useState("");
+  const [showPass, setShowPass] = useState(false);
+  const [loginError, setLoginError] = useState("");
   const [me, setMe] = useState<PartnerId>("p1");
-  const [loginRole, setLoginRole] = useState<PartnerId>("p1");
+  const [syncStatus, setSyncStatus] = useState<"local" | "connecting" | "connected" | "error">(
+    isSupabaseConfigured ? "connecting" : "local"
+  );
+  const [syncErrorMsg, setSyncErrorMsg] = useState("");
   const [tab, setTab] = useState<TabId>("home");
   const [toast, setToast] = useState("");
   const [notifEnabled, setNotifEnabled] = useState(false);
@@ -95,6 +105,7 @@ export default function RuangBerduaApp() {
 
   // Settings form (khusus role yang sedang login)
   const [editMyName, setEditMyName] = useState("");
+  const [editMyEmail, setEditMyEmail] = useState("");
   const [editOldPin, setEditOldPin] = useState("");
   const [editNewPin, setEditNewPin] = useState("");
   const [settingsErr, setSettingsErr] = useState("");
@@ -147,25 +158,39 @@ export default function RuangBerduaApp() {
     setTimeout(() => setToast(""), 2600);
   };
 
+  const normalizeState = (raw: any): AppState => ({
+    ...INITIAL_STATE,
+    ...raw,
+    p1Email: raw?.p1Email || INITIAL_STATE.p1Email,
+    p2Email: raw?.p2Email || INITIAL_STATE.p2Email,
+    p1Pin: raw?.p1Pin || INITIAL_STATE.p1Pin,
+    p2Pin: raw?.p2Pin || INITIAL_STATE.p2Pin,
+    messages: Array.isArray(raw?.messages) ? raw.messages : [],
+    stickers: Array.isArray(raw?.stickers) ? raw.stickers : [],
+  });
+
   useEffect(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY);
-      if (saved) {
-        const raw = JSON.parse(saved);
-        const parsed: AppState = {
-          ...INITIAL_STATE,
-          ...raw,
-          p1Pin: raw.p1Pin || "1111",
-          p2Pin: raw.p2Pin || "2222",
-          messages: Array.isArray(raw.messages) ? raw.messages : [],
-          stickers: Array.isArray(raw.stickers) ? raw.stickers : [],
-        };
-        setState(parsed);
+      if (saved) setState(normalizeState(JSON.parse(saved)));
+      const savedRole = localStorage.getItem(SESSION_KEY) as PartnerId | null;
+      if (savedRole === "p1" || savedRole === "p2") {
+        setMe(savedRole);
+        setUnlocked(true);
       }
     } catch {}
     setHydrated(true);
 
     if (isSupabaseConfigured && supabase) {
+      const applyCloudPayload = (cloudRaw: any) => {
+        if (!cloudRaw || Object.keys(cloudRaw).length === 0) return;
+        setState((prev) => {
+          const merged = normalizeState({ ...prev, ...cloudRaw });
+          try { localStorage.setItem(STORAGE_KEY, JSON.stringify(merged)); } catch {}
+          return merged;
+        });
+      };
+
       const fetchLatest = () => {
         supabase!
           .from("couple_rooms")
@@ -174,15 +199,14 @@ export default function RuangBerduaApp() {
           .maybeSingle()
           .then(({ data, error }) => {
             if (error) {
-              console.error("Supabase fetch error:", error.message);
+              setSyncStatus("error");
+              setSyncErrorMsg(error.message);
               return;
             }
+            setSyncStatus("connected");
+            setSyncErrorMsg("");
             if (data?.payload && Object.keys(data.payload).length > 0) {
-              setState((prev) => {
-                const merged = { ...prev, ...data.payload };
-                try { localStorage.setItem(STORAGE_KEY, JSON.stringify(merged)); } catch {}
-                return merged;
-              });
+              applyCloudPayload(data.payload);
             }
           });
       };
@@ -195,19 +219,13 @@ export default function RuangBerduaApp() {
           "postgres_changes",
           { event: "*", schema: "public", table: "couple_rooms", filter: `room_code=eq.${ROOM_CODE}` },
           (payload: any) => {
-            if (payload.new?.payload) {
-              setState((prev) => {
-                const merged = { ...prev, ...payload.new.payload };
-                try { localStorage.setItem(STORAGE_KEY, JSON.stringify(merged)); } catch {}
-                return merged;
-              });
-            }
+            setSyncStatus("connected");
+            if (payload.new?.payload) applyCloudPayload(payload.new.payload);
           }
         )
         .subscribe();
 
-      // Fallback polling ringan tiap 4 detik + saat layar HP aktif lagi
-      const intervalId = setInterval(fetchLatest, 4000);
+      const intervalId = setInterval(fetchLatest, 3500);
       const onVisible = () => {
         if (document.visibilityState === "visible") fetchLatest();
       };
@@ -237,35 +255,44 @@ export default function RuangBerduaApp() {
             updated_at: new Date().toISOString(),
           })
           .then(({ error }) => {
-            if (error) console.error("Supabase sync error:", error.message);
+            if (error) {
+              setSyncStatus("error");
+              setSyncErrorMsg(error.message);
+            } else {
+              setSyncStatus("connected");
+              setSyncErrorMsg("");
+            }
           });
       }
       return next;
     });
   };
 
-  const activeRolePin = loginRole === "p1" ? (state.p1Pin || "1111") : (state.p2Pin || "2222");
+  const handleEmailLogin = (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoginError("");
+    const email = emailInput.trim().toLowerCase();
+    const pass = passInput.trim();
+    const p1Email = (state.p1Email || INITIAL_STATE.p1Email).trim().toLowerCase();
+    const p2Email = (state.p2Email || INITIAL_STATE.p2Email).trim().toLowerCase();
+    const p1Pass = state.p1Pin || INITIAL_STATE.p1Pin;
+    const p2Pass = state.p2Pin || INITIAL_STATE.p2Pin;
 
-  const handleDigit = (d: string) => {
-    if (pinInput.length >= 4) return;
-    const next = pinInput + d;
-    setPinInput(next);
-    setPinError("");
-    if (next.length === 4) {
-      if (next === activeRolePin) {
-        setMe(loginRole);
-        setTimeout(() => {
-          setUnlocked(true);
-          setPinInput("");
-        }, 120);
-      } else {
-        setTimeout(() => {
-          const roleLabel = loginRole === "p1" ? state.profile.p1Name : state.profile.p2Name;
-          setPinError(`PIN ${roleLabel} salah, coba lagi.`);
-          setPinInput("");
-        }, 180);
-      }
+    if (email === p1Email && pass === p1Pass) {
+      setMe("p1");
+      setUnlocked(true);
+      try { localStorage.setItem(SESSION_KEY, "p1"); } catch {}
+      setPassInput("");
+      return;
     }
+    if (email === p2Email && pass === p2Pass) {
+      setMe("p2");
+      setUnlocked(true);
+      try { localStorage.setItem(SESSION_KEY, "p2"); } catch {}
+      setPassInput("");
+      return;
+    }
+    setLoginError("Email atau password belum cocok. Coba cek lagi.");
   };
 
 
@@ -354,78 +381,91 @@ export default function RuangBerduaApp() {
 
   if (!hydrated) return null;
 
-  // Interactive PIN Numpad Lock Screen
+  // Simple Email + Password Login Screen
   if (!unlocked) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-stone-100 px-4 py-8">
-        <div className="animate-pop w-full max-w-sm rounded-[36px] border border-stone-200 bg-stone-50 p-8 text-center shadow-sm">
-          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-orange-50 text-orange-600">
-            <Heart className="h-5 w-5 fill-orange-200" />
+        <div className="animate-pop w-full max-w-sm rounded-[32px] border border-stone-200 bg-white p-7 shadow-sm">
+          <div className="text-center">
+            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-orange-50 text-orange-600">
+              <Heart className="h-5 w-5 fill-orange-200" />
+            </div>
+            <h1 className="mt-4 font-serif text-4xl italic tracking-tight text-zinc-900">Ruang Berdua</h1>
+            <p className="mt-1 text-xs text-zinc-500">Masuk dengan email &amp; password akun kamu</p>
           </div>
-          <h1 className="mt-4 font-serif text-4xl italic tracking-tight text-zinc-900">Ruang Berdua</h1>
-          <p className="mt-1.5 text-xs text-zinc-500">Pilih akun kamu lalu masukkan 4 digit PIN</p>
 
-          <div className="mt-5 grid grid-cols-2 gap-2 rounded-full border border-stone-200 bg-white p-1 shadow-sm">
+          <form onSubmit={handleEmailLogin} className="mt-6 space-y-3.5 text-xs">
+            <div>
+              <label className="font-semibold text-zinc-700">Email</label>
+              <div className="relative mt-1">
+                <Mail className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-400" />
+                <input
+                  type="email"
+                  required
+                  value={emailInput}
+                  onChange={(e) => setEmailInput(e.target.value)}
+                  placeholder="nama@email.com"
+                  className="w-full rounded-2xl border border-stone-200 bg-stone-50 py-2.5 pl-10 pr-3.5 text-sm text-zinc-900 placeholder:text-zinc-400 focus:border-zinc-900 focus:bg-white focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="font-semibold text-zinc-700">Password</label>
+              <div className="relative mt-1">
+                <Lock className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-400" />
+                <input
+                  type={showPass ? "text" : "password"}
+                  required
+                  value={passInput}
+                  onChange={(e) => setPassInput(e.target.value)}
+                  placeholder="Masukkan password"
+                  className="w-full rounded-2xl border border-stone-200 bg-stone-50 py-2.5 pl-10 pr-10 text-sm text-zinc-900 placeholder:text-zinc-400 focus:border-zinc-900 focus:bg-white focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPass((v) => !v)}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-900"
+                  aria-label="Lihat password"
+                >
+                  {showPass ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                </button>
+              </div>
+            </div>
+
+            {loginError && (
+              <div className="rounded-2xl bg-orange-50 px-3.5 py-2.5 text-xs font-medium text-orange-700">
+                {loginError}
+              </div>
+            )}
+
             <button
-              type="button"
-              onClick={() => { setLoginRole("p1"); setPinInput(""); setPinError(""); }}
-              className={`rounded-full py-2 text-xs font-semibold transition ${
-                loginRole === "p1" ? "bg-zinc-900 text-white" : "text-zinc-500 hover:text-zinc-900"
+              type="submit"
+              className="mt-2 w-full rounded-full bg-zinc-900 py-3 text-sm font-semibold text-white transition active:scale-95 hover:bg-orange-600"
+            >
+              Masuk
+            </button>
+          </form>
+
+          <div className="mt-5 flex items-center justify-center gap-1.5 text-[11px] text-zinc-500">
+            <span
+              className={`h-2 w-2 rounded-full ${
+                syncStatus === "connected"
+                  ? "bg-emerald-600"
+                  : syncStatus === "error"
+                  ? "bg-red-600"
+                  : "bg-orange-500"
               }`}
-            >
-              {state.profile.p1Name}
-            </button>
-            <button
-              type="button"
-              onClick={() => { setLoginRole("p2"); setPinInput(""); setPinError(""); }}
-              className={`rounded-full py-2 text-xs font-semibold transition ${
-                loginRole === "p2" ? "bg-orange-600 text-white" : "text-zinc-500 hover:text-zinc-900"
-              }`}
-            >
-              {state.profile.p2Name}
-            </button>
-          </div>
-
-          <div className="mt-6 flex justify-center gap-3.5">
-            {[0, 1, 2, 3].map((i) => (
-              <span
-                key={i}
-                className={`h-3.5 w-3.5 rounded-full transition-all duration-150 ${
-                  i < pinInput.length ? "scale-110 bg-orange-600" : "bg-stone-200"
-                }`}
-              />
-            ))}
-          </div>
-
-          <div className="mt-2 h-4 text-xs font-medium text-orange-600">{pinError}</div>
-
-          <div className="mx-auto mt-4 grid max-w-[240px] grid-cols-3 gap-3">
-            {["1", "2", "3", "4", "5", "6", "7", "8", "9"].map((n) => (
-              <button
-                key={n}
-                type="button"
-                onClick={() => handleDigit(n)}
-                className="flex h-16 w-16 items-center justify-center rounded-full border border-stone-200 bg-white text-lg font-semibold text-zinc-900 shadow-sm transition active:scale-90 hover:border-zinc-400"
-              >
-                {n}
-              </button>
-            ))}
-            <div />
-            <button
-              type="button"
-              onClick={() => handleDigit("0")}
-              className="flex h-16 w-16 items-center justify-center rounded-full border border-stone-200 bg-white text-lg font-semibold text-zinc-900 shadow-sm transition active:scale-90 hover:border-zinc-400"
-            >
-              0
-            </button>
-            <button
-              type="button"
-              onClick={() => setPinInput((p) => p.slice(0, -1))}
-              className="flex h-16 w-16 items-center justify-center rounded-full border border-stone-200 bg-stone-100 text-zinc-900 transition active:scale-90 hover:bg-stone-200"
-              aria-label="Hapus digit"
-            >
-              <Delete className="h-5 w-5" />
-            </button>
+            />
+            <span>
+              {syncStatus === "connected"
+                ? "Tersambung Cloud (2 HP)"
+                : syncStatus === "connecting"
+                ? "Menyambungkan Cloud..."
+                : syncStatus === "error"
+                ? `Cloud error: ${syncErrorMsg}`
+                : "Mode Lokal (Env Supabase belum terpasang)"}
+            </span>
           </div>
         </div>
       </div>
@@ -454,8 +494,24 @@ export default function RuangBerduaApp() {
           <div className="min-w-0">
             <h1 className="font-serif text-2xl italic leading-none text-zinc-900">Ruang Berdua</h1>
             <div className="mt-1 flex items-center gap-1.5 text-[11px] text-zinc-500">
-              <span className={`h-1.5 w-1.5 rounded-full ${isSupabaseConfigured ? "bg-emerald-700" : "bg-orange-600"}`} />
-              <span>{isSupabaseConfigured ? "Sync aktif" : "Mode lokal"}</span>
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  syncStatus === "connected"
+                    ? "bg-emerald-600"
+                    : syncStatus === "error"
+                    ? "bg-red-600"
+                    : "bg-orange-500"
+                }`}
+              />
+              <span className="truncate max-w-[140px]">
+                {syncStatus === "connected"
+                  ? "Sync 2 HP aktif"
+                  : syncStatus === "connecting"
+                  ? "Menyambungkan..."
+                  : syncStatus === "error"
+                  ? "Sync error (cek Pengaturan)"
+                  : "Mode lokal (belum sync)"}
+              </span>
             </div>
           </div>
 
@@ -483,6 +539,7 @@ export default function RuangBerduaApp() {
               type="button"
               onClick={() => {
                 setEditMyName(myName);
+                setEditMyEmail(me === "p1" ? (state.p1Email || INITIAL_STATE.p1Email) : (state.p2Email || INITIAL_STATE.p2Email));
                 setEditOldPin("");
                 setEditNewPin("");
                 setSettingsErr("");
@@ -496,10 +553,10 @@ export default function RuangBerduaApp() {
             <button
               type="button"
               onClick={() => {
+                try { localStorage.removeItem(SESSION_KEY); } catch {}
                 setUnlocked(false);
-                setLoginRole(me);
-                setPinInput("");
-                setPinError("");
+                setPassInput("");
+                setLoginError("");
               }}
               className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-stone-200 bg-white text-zinc-900 shadow-sm transition active:scale-95 hover:bg-orange-50 hover:text-orange-600"
               aria-label="Keluar / Ganti akun"
@@ -1811,70 +1868,91 @@ export default function RuangBerduaApp() {
               <div className="flex items-center justify-between">
                 <div>
                   <h2 className="text-base font-bold text-zinc-900">Pengaturan Akun {myName}</h2>
-                  <p className="text-[11px] text-zinc-500">Ubah nama panggilan &amp; PIN pribadi kamu sendiri</p>
+                  <p className="text-[11px] text-zinc-500">Ubah nama, email login &amp; password pribadi</p>
                 </div>
                 <button type="button" onClick={() => setSettingsOpen(false)} className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-stone-100 text-zinc-900 hover:bg-stone-200">
                   <X className="h-4 w-4" />
                 </button>
               </div>
+
+              {/* Cloud Sync Diagnostic Box */}
+              <div className={`mt-3 rounded-2xl px-3.5 py-2.5 text-[11px] ${
+                syncStatus === "connected" ? "bg-emerald-50 text-emerald-800" : "bg-orange-50 text-orange-800"
+              }`}>
+                <div className="font-bold">
+                  Status Sync 2 HP:{" "}
+                  {syncStatus === "connected"
+                    ? "Tersambung (Supabase aktif)"
+                    : syncStatus === "error"
+                    ? "Gagal Tersambung"
+                    : "Mode Lokal (Env Supabase belum terdeteksi)"}
+                </div>
+                {syncErrorMsg && <div className="mt-1 font-mono text-[10px]">{syncErrorMsg}</div>}
+                {syncStatus === "local" && (
+                  <div className="mt-1">Tambahkan NEXT_PUBLIC_SUPABASE_URL &amp; NEXT_PUBLIC_SUPABASE_ANON_KEY di Vercel lalu Redeploy.</div>
+                )}
+              </div>
+
               <form
                 className="mt-4 space-y-3 text-xs"
                 onSubmit={(e) => {
                   e.preventDefault();
                   setSettingsErr("");
-                  const myCurrentPin = me === "p1" ? (state.p1Pin || "1111") : (state.p2Pin || "2222");
-                  let nextPin = myCurrentPin;
+                  const myCurrentPass = me === "p1" ? (state.p1Pin || "1111") : (state.p2Pin || "2222");
+                  let nextPass = myCurrentPass;
 
-                  if (editNewPin.length > 0) {
-                    if (editOldPin !== myCurrentPin) {
-                      setSettingsErr("PIN lama kamu tidak cocok.");
+                  if (editNewPin.trim().length > 0) {
+                    if (editOldPin.trim() !== myCurrentPass) {
+                      setSettingsErr("Password lama tidak cocok.");
                       return;
                     }
-                    if (editNewPin.length !== 4) {
-                      setSettingsErr("PIN baru harus tepat 4 angka.");
+                    if (editNewPin.trim().length < 4) {
+                      setSettingsErr("Password baru minimal 4 karakter.");
                       return;
                     }
-                    nextPin = editNewPin;
+                    nextPass = editNewPin.trim();
                   }
 
                   updateState((s) => ({
                     ...s,
-                    p1Pin: me === "p1" ? nextPin : (s.p1Pin || "1111"),
-                    p2Pin: me === "p2" ? nextPin : (s.p2Pin || "2222"),
+                    p1Email: me === "p1" ? (editMyEmail.trim().toLowerCase() || s.p1Email) : s.p1Email,
+                    p2Email: me === "p2" ? (editMyEmail.trim().toLowerCase() || s.p2Email) : s.p2Email,
+                    p1Pin: me === "p1" ? nextPass : (s.p1Pin || "1111"),
+                    p2Pin: me === "p2" ? nextPass : (s.p2Pin || "2222"),
                     profile: me === "p1"
                       ? { ...s.profile, p1Name: editMyName.trim() || s.profile.p1Name }
                       : { ...s.profile, p2Name: editMyName.trim() || s.profile.p2Name },
                   }));
                   setSettingsOpen(false);
-                  notify(editNewPin ? "Profil & PIN pribadi diperbarui." : "Nama panggilan diperbarui.");
+                  notify("Pengaturan akun disimpan.");
                 }}
               >
                 <div>
                   <label className="font-semibold text-zinc-500">Nama Panggilan Kamu</label>
                   <input value={editMyName} onChange={(e) => setEditMyName(e.target.value)} className={`mt-1 ${inputBox} text-sm`} />
                 </div>
+                <div>
+                  <label className="font-semibold text-zinc-500">Email Login Kamu</label>
+                  <input type="email" value={editMyEmail} onChange={(e) => setEditMyEmail(e.target.value)} className={`mt-1 ${inputBox} text-sm`} />
+                </div>
                 <div className="border-t border-stone-200 pt-3">
-                  <label className="font-semibold text-zinc-500">PIN Lama (isi jika ingin ganti PIN)</label>
+                  <label className="font-semibold text-zinc-500">Password Lama (isi jika ingin ganti)</label>
                   <input
                     type="password"
-                    inputMode="numeric"
-                    maxLength={4}
                     value={editOldPin}
-                    onChange={(e) => setEditOldPin(e.target.value.replace(/\D/g, ""))}
-                    placeholder="4 angka PIN sekarang"
-                    className={`mt-1 ${inputBox} font-mono text-sm`}
+                    onChange={(e) => setEditOldPin(e.target.value)}
+                    placeholder="Password sekarang"
+                    className={`mt-1 ${inputBox} text-sm`}
                   />
                 </div>
                 <div>
-                  <label className="font-semibold text-zinc-500">PIN Baru (4 angka)</label>
+                  <label className="font-semibold text-zinc-500">Password Baru (min. 4 karakter)</label>
                   <input
                     type="password"
-                    inputMode="numeric"
-                    maxLength={4}
                     value={editNewPin}
-                    onChange={(e) => setEditNewPin(e.target.value.replace(/\D/g, ""))}
-                    placeholder="Kosongkan jika tidak ganti PIN"
-                    className={`mt-1 ${inputBox} font-mono text-sm`}
+                    onChange={(e) => setEditNewPin(e.target.value)}
+                    placeholder="Kosongkan jika tidak ganti"
+                    className={`mt-1 ${inputBox} text-sm`}
                   />
                 </div>
                 {settingsErr && <p className="text-xs font-medium text-orange-600">{settingsErr}</p>}

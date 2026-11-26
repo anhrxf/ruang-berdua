@@ -129,6 +129,8 @@ export interface StickerItem {
 
 export interface AppState {
   pin?: string;
+  p1Email: string;
+  p2Email: string;
   p1Pin: string;
   p2Pin: string;
   profile: Profile;

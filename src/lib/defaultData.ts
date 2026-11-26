@@ -11,11 +11,13 @@ export const QUESTION_BANK = [
 ];
 
 export const INITIAL_STATE: AppState = {
+  p1Email: "anhar@berdua.app",
+  p2Email: "nada@berdua.app",
   p1Pin: "1111",
   p2Pin: "2222",
   profile: {
-    p1Name: "Aku",
-    p2Name: "Kamu",
+    p1Name: "Anhar",
+    p2Name: "Nada",
     p1Status: "Lagi santai",
     p2Status: "Lagi kangen",
     p1UpdatedAt: "Baru saja",
