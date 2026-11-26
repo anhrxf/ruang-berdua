@@ -11,6 +11,8 @@ import {
   RefreshCw,
   Smile,
   Plus,
+  Phone,
+  Video,
 } from "lucide-react";
 import { ChatMessage, PartnerId, StickerItem } from "@/lib/types";
 
@@ -24,6 +26,7 @@ interface Props {
   onDelete: (id: string) => void;
   onAddSticker: (sticker: StickerItem) => void;
   onDeleteSticker: (id: string) => void;
+  onStartCall: (type: "audio" | "video") => void;
 }
 
 function compressImage(file: File, maxW = 720, quality = 0.72): Promise<string> {
@@ -59,6 +62,7 @@ export default function ChatView({
   onDelete,
   onAddSticker,
   onDeleteSticker,
+  onStartCall,
 }: Props) {
   const [text, setText] = useState("");
   const [pendingImg, setPendingImg] = useState<string | null>(null);
@@ -305,9 +309,26 @@ export default function ChatView({
           <div className="text-sm font-bold text-zinc-900">Chat Privat &middot; {partnerName}</div>
           <div className="text-[11px] text-zinc-500">Teks, live kamera, foto &amp; stiker custom</div>
         </div>
-        <span className="rounded-full bg-emerald-50 px-2.5 py-1 text-[10px] font-semibold text-emerald-700">
-          {messages.length} pesan
-        </span>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => onStartCall("audio")}
+            className="flex h-8 w-8 items-center justify-center rounded-full border border-stone-200 bg-white text-zinc-900 shadow-sm transition active:scale-95 hover:bg-emerald-50 hover:text-emerald-700"
+            aria-label="Telepon suara"
+            title="Telepon Suara"
+          >
+            <Phone className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => onStartCall("video")}
+            className="flex h-8 w-8 items-center justify-center rounded-full border border-stone-200 bg-white text-zinc-900 shadow-sm transition active:scale-95 hover:bg-orange-50 hover:text-orange-600"
+            aria-label="Video call"
+            title="Video Call"
+          >
+            <Video className="h-3.5 w-3.5" />
+          </button>
+        </div>
       </div>
 
       {/* Messages List */}

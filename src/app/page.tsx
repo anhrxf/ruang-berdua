@@ -38,6 +38,7 @@ import { isSupabaseConfigured, supabase } from "@/lib/supabase";
 import ScratchCard from "@/components/ScratchCard";
 import DrawPad from "@/components/DrawPad";
 import ChatView from "@/components/ChatView";
+import CallOverlay, { CallType } from "@/components/CallOverlay";
 
 type TabId = "home" | "chat" | "explore" | "memories" | "play" | "goals";
 
@@ -61,23 +62,34 @@ function initials(name: string): string {
 }
 
 
-function playChime() {
+let sharedAudioCtx: AudioContext | null = null;
+
+function unlockAudio() {
   try {
     const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
     if (!AudioCtx) return;
-    const ctx = new AudioCtx();
+    if (!sharedAudioCtx) sharedAudioCtx = new AudioCtx();
+    if (sharedAudioCtx.state === "suspended") sharedAudioCtx.resume();
+  } catch {}
+}
+
+function playChime() {
+  try {
+    unlockAudio();
+    if (!sharedAudioCtx) return;
+    const ctx = sharedAudioCtx;
     const now = ctx.currentTime;
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.type = "sine";
     osc.frequency.setValueAtTime(660, now);
-    osc.frequency.setValueAtTime(880, now + 0.09);
-    gain.gain.setValueAtTime(0.08, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
+    osc.frequency.setValueAtTime(880, now + 0.1);
+    gain.gain.setValueAtTime(0.16, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.35);
     osc.connect(gain);
     gain.connect(ctx.destination);
     osc.start(now);
-    osc.stop(now + 0.3);
+    osc.stop(now + 0.36);
   } catch {}
 }
 
@@ -99,6 +111,7 @@ export default function RuangBerduaApp() {
   const [notifEnabled, setNotifEnabled] = useState(false);
   const [unreadCount, setUnreadCount] = useState(0);
   const [incomingBanner, setIncomingBanner] = useState<{ sender: string; text: string } | null>(null);
+  const [outgoingCall, setOutgoingCall] = useState<{ id: number; type: CallType } | null>(null);
   const lastMsgIdRef = useRef<string | null>(null);
   const initializedMsgRef = useRef(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -295,6 +308,13 @@ export default function RuangBerduaApp() {
     setLoginError("Email atau password belum cocok. Coba cek lagi.");
   };
 
+
+  // Unlock browser audio on first tap so notification sound works on mobile
+  useEffect(() => {
+    const handleUnlock = () => unlockAudio();
+    window.addEventListener("pointerdown", handleUnlock, { once: true });
+    return () => window.removeEventListener("pointerdown", handleUnlock);
+  }, []);
 
   // Check saved notification permission on load
   useEffect(() => {
@@ -620,7 +640,11 @@ export default function RuangBerduaApp() {
 
                 {state.profile.lastNudge && (
                   <div className="mt-3.5 flex items-center justify-between rounded-2xl bg-orange-50 px-3.5 py-2.5 text-xs text-zinc-900">
-                    <span className="font-medium">{state.profile.lastNudge.text}</span>
+                    <span className="font-medium">
+                      {state.profile.lastNudge.from === me
+                        ? `Kamu baru aja nyolek ${partnerName}`
+                        : `${state.profile.lastNudge.from === "p1" ? state.profile.p1Name : state.profile.p2Name} baru aja nyolek kamu!`}
+                    </span>
                     <span className="shrink-0 font-semibold text-orange-600">{state.profile.lastNudge.at}</span>
                   </div>
                 )}
@@ -889,6 +913,7 @@ export default function RuangBerduaApp() {
                     stickers: (s.stickers || []).filter((x) => x.id !== id),
                   }))
                 }
+                onStartCall={(type) => setOutgoingCall({ id: Date.now(), type })}
               />
             </div>
           )}
@@ -1963,6 +1988,15 @@ export default function RuangBerduaApp() {
             </div>
           </div>
         )}
+
+        {/* Voice & Video Call Overlay */}
+        <CallOverlay
+          me={me}
+          myName={myName}
+          partnerName={partnerName}
+          outgoingTrigger={outgoingCall}
+          onClearTrigger={() => setOutgoingCall(null)}
+        />
 
         {/* Toast */}
         {toast && (
