@@ -1,6 +1,15 @@
 import { NextResponse } from "next/server";
-import webpush from "web-push";
 import { createClient } from "@supabase/supabase-js";
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const webpush = require("web-push");
+
+export const runtime = "nodejs";
+
+export async function GET() {
+  return NextResponse.json({
+    publicKey: process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY || "",
+  });
+}
 
 export async function POST(req: Request) {
   try {

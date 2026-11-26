@@ -405,7 +405,12 @@ export default function RuangBerduaApp() {
       if (!("serviceWorker" in navigator) || !("PushManager" in window)) {
         return "Browser belum support Push (di iPhone wajib Add to Home Screen dulu)";
       }
-      const vapidPublic = process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY || "";
+      let vapidPublic = process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY || "";
+      if (!vapidPublic) {
+        const r = await fetch("/api/push");
+        const d = await r.json();
+        vapidPublic = d.publicKey || "";
+      }
       if (!vapidPublic) return "NEXT_PUBLIC_VAPID_PUBLIC_KEY belum kebaca (Redeploy Vercel)";
       if (!supabase) return "Supabase belum terkonfigurasi";
 
