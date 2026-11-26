@@ -224,24 +224,28 @@ export default function RuangBerduaApp() {
         });
       };
 
-      const fetchLatest = () => {
-        supabase!
-          .from("couple_rooms")
-          .select("payload")
-          .eq("room_code", ROOM_CODE)
-          .maybeSingle()
-          .then(({ data, error }) => {
-            if (error) {
-              setSyncStatus("error");
-              setSyncErrorMsg(error.message);
-              return;
-            }
-            setSyncStatus("connected");
-            setSyncErrorMsg("");
-            if (data?.payload && Object.keys(data.payload).length > 0) {
-              applyCloudPayload(data.payload);
-            }
-          });
+      const fetchLatest = async () => {
+        try {
+          const { data, error } = await supabase!
+            .from("couple_rooms")
+            .select("payload")
+            .eq("room_code", ROOM_CODE)
+            .maybeSingle();
+
+          if (error) {
+            setSyncStatus("error");
+            setSyncErrorMsg(error.message);
+            return;
+          }
+          setSyncStatus("connected");
+          setSyncErrorMsg("");
+          if (data?.payload && Object.keys(data.payload).length > 0) {
+            applyCloudPayload(data.payload);
+          }
+        } catch (err: any) {
+          setSyncStatus("error");
+          setSyncErrorMsg(err?.message || "Gagal konek ke Supabase (cek URL/jaringan)");
+        }
       };
 
       fetchLatest();
