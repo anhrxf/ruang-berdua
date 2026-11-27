@@ -32,7 +32,7 @@ import {
   Mail,
   RefreshCw,
 } from "lucide-react";
-import { AppState, PartnerId } from "@/lib/types";
+import { AppState, ChatMessage, PartnerId } from "@/lib/types";
 import { INITIAL_STATE, QUESTION_BANK } from "@/lib/defaultData";
 import { isSupabaseConfigured, supabase } from "@/lib/supabase";
 import ScratchCard from "@/components/ScratchCard";
@@ -115,6 +115,7 @@ function sendRemotePush(targetRole: PartnerId, title: string, body: string, tag 
 
 export default function RuangBerduaApp() {
   const [state, setState] = useState<AppState>(INITIAL_STATE);
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [hydrated, setHydrated] = useState(false);
   const [unlocked, setUnlocked] = useState(false);
   const [emailInput, setEmailInput] = useState("");
@@ -290,6 +291,7 @@ export default function RuangBerduaApp() {
       const forceRefresh = () => {
         lastCloudUpdatedRef.current = "";
         fetchLatest();
+        fetchChatMessages();
       };
 
       const onVisible = () => {
@@ -346,7 +348,7 @@ export default function RuangBerduaApp() {
             .upsert({
               room_code: ROOM_CODE,
               pin_code: next.p1Pin || "1111",
-              payload: next,
+              payload: { ...next, messages: [] },
               updated_at: nowIso,
             })
             .then(({ error }) => {
@@ -394,6 +396,115 @@ export default function RuangBerduaApp() {
   };
 
 
+  // Dedicated real-time table for Chat (1 row per message = zero overwrite, zero lag!)
+  const fetchChatMessages = async () => {
+    if (!isSupabaseConfigured || !supabase) return;
+    try {
+      const { data, error } = await supabase
+        .from("chat_messages")
+        .select("id, sender, text, image_data_url, is_sticker, reply_to, time_label")
+        .eq("room_code", ROOM_CODE)
+        .order("created_at", { ascending: true })
+        .limit(200);
+      if (error) {
+        console.error("chat_messages fetch error:", error.message);
+        return;
+      }
+      if (data) {
+        const mapped: ChatMessage[] = data.map((row: any) => ({
+          id: row.id,
+          sender: row.sender as PartnerId,
+          text: row.text || "",
+          imageDataUrl: row.image_data_url || undefined,
+          isSticker: Boolean(row.is_sticker),
+          replyTo: row.reply_to || undefined,
+          timeLabel: row.time_label || "",
+        }));
+        setChatMessages(mapped);
+      }
+    } catch {}
+  };
+
+  useEffect(() => {
+    if (!isSupabaseConfigured || !supabase) return;
+    fetchChatMessages();
+
+    const chatChannel = supabase
+      .channel("couple_chat_table_realtime")
+      .on(
+        "postgres_changes",
+        { event: "INSERT", schema: "public", table: "chat_messages", filter: `room_code=eq.${ROOM_CODE}` },
+        (payload: any) => {
+          const row = payload.new;
+          if (!row?.id) return;
+          const incoming: ChatMessage = {
+            id: row.id,
+            sender: row.sender as PartnerId,
+            text: row.text || "",
+            imageDataUrl: row.image_data_url || undefined,
+            isSticker: Boolean(row.is_sticker),
+            replyTo: row.reply_to || undefined,
+            timeLabel: row.time_label || "",
+          };
+          setChatMessages((prev) => (prev.some((m) => m.id === incoming.id) ? prev : [...prev, incoming]));
+        }
+      )
+      .on(
+        "postgres_changes",
+        { event: "DELETE", schema: "public", table: "chat_messages" },
+        (payload: any) => {
+          const oldId = payload.old?.id;
+          if (oldId) setChatMessages((prev) => prev.filter((m) => m.id !== oldId));
+        }
+      )
+      .subscribe();
+
+    return () => {
+      supabase?.removeChannel(chatChannel);
+    };
+  }, []);
+
+  const handleSendChat = async (msg: ChatMessage, sendPush = true) => {
+    // 1. Tampilkan langsung di layar pengirim (0ms delay!)
+    setChatMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]));
+
+    const targetRole: PartnerId = me === "p1" ? "p2" : "p1";
+    const preview = msg.isSticker
+      ? "Mengirim stiker"
+      : msg.imageDataUrl && !msg.text
+      ? "Mengirim foto"
+      : msg.text || "Pesan baru";
+
+    // 2. Simpan 1 baris ringan ke tabel chat_messages (anti-timpa!)
+    if (isSupabaseConfigured && supabase) {
+      const { error } = await supabase.from("chat_messages").insert({
+        id: msg.id,
+        room_code: ROOM_CODE,
+        sender: msg.sender,
+        text: msg.text || "",
+        image_data_url: msg.imageDataUrl || null,
+        is_sticker: Boolean(msg.isSticker),
+        reply_to: msg.replyTo || null,
+        time_label: msg.timeLabel,
+      });
+      if (error) {
+        console.error("Insert chat error:", error.message);
+        notify(`Gagal kirim chat: ${error.message}`);
+        return;
+      }
+      if (sendPush) {
+        sendRemotePush(targetRole, `Pesan dari ${myName}`, preview, "chat");
+      }
+    }
+  };
+
+  const handleDeleteChat = async (id: string) => {
+    setChatMessages((prev) => prev.filter((m) => m.id !== id));
+    if (isSupabaseConfigured && supabase) {
+      await supabase.from("chat_messages").delete().eq("id", id);
+    }
+  };
+
   // Unlock browser audio on first tap so notification sound works on mobile
   useEffect(() => {
     const handleUnlock = () => unlockAudio();
@@ -419,7 +530,7 @@ export default function RuangBerduaApp() {
 
   // Detect new incoming messages from partner and fire active notifications
   useEffect(() => {
-    const msgs = state.messages || [];
+    const msgs = chatMessages;
     if (!initializedMsgRef.current) {
       if (hydrated) {
         lastMsgIdRef.current = msgs.length > 0 ? msgs[msgs.length - 1].id : null;
@@ -461,7 +572,7 @@ export default function RuangBerduaApp() {
         }
       }
     }
-  }, [state.messages, hydrated, unlocked, me, tab, state.profile.p1Name, state.profile.p2Name]);
+  }, [chatMessages, hydrated, unlocked, me, tab, state.profile.p1Name, state.profile.p2Name]);
 
   const subscribeWebPush = async (role: PartnerId): Promise<string> => {
     try {
@@ -1018,29 +1129,10 @@ export default function RuangBerduaApp() {
                 me={me}
                 p1Name={state.profile.p1Name}
                 p2Name={state.profile.p2Name}
-                messages={state.messages || []}
+                messages={chatMessages}
                 stickers={state.stickers || []}
-                onSend={(msg) => {
-                  const targetRole: PartnerId = me === "p1" ? "p2" : "p1";
-                  const preview = msg.isSticker
-                    ? "Mengirim stiker"
-                    : msg.imageDataUrl && !msg.text
-                    ? "Mengirim foto"
-                    : msg.text || "Pesan baru";
-                  updateState(
-                    (s) => ({
-                      ...s,
-                      messages: [...(s.messages || []), msg],
-                    }),
-                    () => sendRemotePush(targetRole, `Pesan dari ${myName}`, preview, "chat")
-                  );
-                }}
-                onDelete={(id) =>
-                  updateState((s) => ({
-                    ...s,
-                    messages: (s.messages || []).filter((m) => m.id !== id),
-                  }))
-                }
+                onSend={(msg) => handleSendChat(msg, true)}
+                onDelete={(id) => handleDeleteChat(id)}
                 onAddSticker={(st) => {
                   updateState((s) => ({
                     ...s,
@@ -2190,13 +2282,10 @@ export default function RuangBerduaApp() {
               ? `[CALL] ${kind} (${mins}:${secs})`
               : `[CALL] ${kind} tidak terjawab`;
             const now = new Date().toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit" });
-            updateState((s) => ({
-              ...s,
-              messages: [
-                ...(s.messages || []),
-                { id: "call-" + Date.now(), sender: me, text: summary, timeLabel: now },
-              ],
-            }));
+            handleSendChat(
+              { id: "call-" + Date.now(), sender: me, text: summary, timeLabel: now },
+              false
+            );
           }}
         />
 
