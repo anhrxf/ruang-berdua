@@ -116,6 +116,8 @@ export interface ChatMessage {
   sender: PartnerId;
   text: string;
   imageDataUrl?: string;
+  mediaType?: "image" | "video" | "audio";
+  mediaUrl?: string;
   isSticker?: boolean;
   replyTo?: { senderName: string; text: string };
   timeLabel: string;

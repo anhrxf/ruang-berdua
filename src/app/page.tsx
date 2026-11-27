@@ -405,6 +405,8 @@ export default function RuangBerduaApp() {
     sender: row.sender as PartnerId,
     text: row.text || "",
     imageDataUrl: row.image_data_url || undefined,
+    mediaType: row.media_type || undefined,
+    mediaUrl: row.media_url || undefined,
     isSticker: Boolean(row.is_sticker),
     replyTo: row.reply_to || undefined,
     timeLabel: row.time_label || "",
@@ -415,7 +417,7 @@ export default function RuangBerduaApp() {
     try {
       let query = supabase
         .from("chat_messages")
-        .select("id, sender, text, image_data_url, is_sticker, reply_to, time_label, created_at")
+        .select("id, sender, text, image_data_url, media_type, media_url, is_sticker, reply_to, time_label, created_at")
         .eq("room_code", ROOM_CODE)
         .order("created_at", { ascending: true });
 
@@ -499,39 +501,69 @@ export default function RuangBerduaApp() {
     return () => clearInterval(id);
   }, [tab]);
 
-  const handleSendChat = async (msg: ChatMessage, sendPush = true) => {
+  const handleSendChat = async (
+    msg: ChatMessage,
+    sendPush = true,
+    rawBlob?: { blob: Blob; ext: string; mediaType: "video" | "audio" }
+  ) => {
     // 1. Tampilkan langsung di layar pengirim (0ms)
     setChatMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]));
 
-    // 2. Broadcast instan ke HP pasangan (<100ms, untuk pesan teks / ringan)
-    if (!msg.imageDataUrl || msg.imageDataUrl.length < 120000) {
+    let finalMediaUrl = msg.mediaUrl || null;
+
+    // 2. Jika video/voice note & Supabase aktif, upload dulu ke Storage bucket "chat-media" (1 GB gratis!)
+    if (rawBlob && isSupabaseConfigured && supabase) {
+      const filePath = `${ROOM_CODE}/${msg.id}.${rawBlob.ext}`;
+      const { error: upErr } = await supabase.storage
+        .from("chat-media")
+        .upload(filePath, rawBlob.blob, { contentType: rawBlob.blob.type || undefined, upsert: true });
+
+      if (!upErr) {
+        const { data: pub } = supabase.storage.from("chat-media").getPublicUrl(filePath);
+        finalMediaUrl = pub.publicUrl;
+      } else if (rawBlob.mediaType === "video") {
+        notify("Upload video butuh bucket 'chat-media' di Supabase (jalankan SQL di Canvas).");
+        return;
+      }
+    }
+
+    const syncedMsg: ChatMessage = { ...msg, mediaUrl: finalMediaUrl || undefined };
+
+    // 3. Broadcast instan ke HP pasangan (<100ms)
+    if ((!syncedMsg.imageDataUrl || syncedMsg.imageDataUrl.length < 120000) && (!syncedMsg.mediaUrl || syncedMsg.mediaUrl.startsWith("http"))) {
       chatChannelRef.current?.send({
         type: "broadcast",
         event: "new_msg",
-        payload: { msg },
+        payload: { msg: syncedMsg },
       });
     }
 
     const targetRole: PartnerId = me === "p1" ? "p2" : "p1";
-    const preview = msg.isSticker
+    const preview = syncedMsg.isSticker
       ? "Mengirim stiker"
-      : msg.imageDataUrl && !msg.text
+      : syncedMsg.mediaType === "video"
+      ? "Mengirim video"
+      : syncedMsg.mediaType === "audio"
+      ? "Mengirim voice note"
+      : syncedMsg.imageDataUrl && !syncedMsg.text
       ? "Mengirim foto"
-      : msg.text || "Pesan baru";
+      : syncedMsg.text || "Pesan baru";
 
-    // 3. Simpan ke tabel chat_messages di Supabase
+    // 4. Simpan ke tabel chat_messages di Supabase
     if (isSupabaseConfigured && supabase) {
       const { data, error } = await supabase
         .from("chat_messages")
         .insert({
-          id: msg.id,
+          id: syncedMsg.id,
           room_code: ROOM_CODE,
-          sender: msg.sender,
-          text: msg.text || "",
-          image_data_url: msg.imageDataUrl || null,
-          is_sticker: Boolean(msg.isSticker),
-          reply_to: msg.replyTo || null,
-          time_label: msg.timeLabel,
+          sender: syncedMsg.sender,
+          text: syncedMsg.text || "",
+          image_data_url: syncedMsg.imageDataUrl || null,
+          media_type: syncedMsg.mediaType || null,
+          media_url: finalMediaUrl,
+          is_sticker: Boolean(syncedMsg.isSticker),
+          reply_to: syncedMsg.replyTo || null,
+          time_label: syncedMsg.timeLabel,
         })
         .select("created_at")
         .single();
@@ -1182,7 +1214,7 @@ export default function RuangBerduaApp() {
                 p2Name={state.profile.p2Name}
                 messages={chatMessages}
                 stickers={state.stickers || []}
-                onSend={(msg) => handleSendChat(msg, true)}
+                onSend={(msg, rawBlob) => handleSendChat(msg, true, rawBlob)}
                 onDelete={(id) => handleDeleteChat(id)}
                 onAddSticker={(st) => {
                   updateState((s) => ({
