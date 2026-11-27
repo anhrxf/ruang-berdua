@@ -396,30 +396,52 @@ export default function RuangBerduaApp() {
   };
 
 
-  // Dedicated real-time table for Chat (1 row per message = zero overwrite, zero lag!)
-  const fetchChatMessages = async () => {
+  // Triple-Layer Live Chat Sync: Instant Broadcast + DB Realtime + Zero-Lag Incremental Poll!
+  const chatChannelRef = useRef<any>(null);
+  const lastChatCreatedAtRef = useRef<string>("");
+
+  const mapChatRow = (row: any): ChatMessage => ({
+    id: row.id,
+    sender: row.sender as PartnerId,
+    text: row.text || "",
+    imageDataUrl: row.image_data_url || undefined,
+    isSticker: Boolean(row.is_sticker),
+    replyTo: row.reply_to || undefined,
+    timeLabel: row.time_label || "",
+  });
+
+  const fetchChatMessages = async (onlyNew = false) => {
     if (!isSupabaseConfigured || !supabase) return;
     try {
-      const { data, error } = await supabase
+      let query = supabase
         .from("chat_messages")
-        .select("id, sender, text, image_data_url, is_sticker, reply_to, time_label")
+        .select("id, sender, text, image_data_url, is_sticker, reply_to, time_label, created_at")
         .eq("room_code", ROOM_CODE)
-        .order("created_at", { ascending: true })
-        .limit(200);
+        .order("created_at", { ascending: true });
+
+      if (onlyNew && lastChatCreatedAtRef.current) {
+        query = query.gt("created_at", lastChatCreatedAtRef.current);
+      } else {
+        query = query.limit(200);
+      }
+
+      const { data, error } = await query;
       if (error) {
         console.error("chat_messages fetch error:", error.message);
         return;
       }
-      if (data) {
-        const mapped: ChatMessage[] = data.map((row: any) => ({
-          id: row.id,
-          sender: row.sender as PartnerId,
-          text: row.text || "",
-          imageDataUrl: row.image_data_url || undefined,
-          isSticker: Boolean(row.is_sticker),
-          replyTo: row.reply_to || undefined,
-          timeLabel: row.time_label || "",
-        }));
+      if (!data || data.length === 0) return;
+
+      lastChatCreatedAtRef.current = data[data.length - 1].created_at;
+      const mapped = data.map(mapChatRow);
+
+      if (onlyNew) {
+        setChatMessages((prev) => {
+          const existing = new Set(prev.map((m) => m.id));
+          const added = mapped.filter((m) => !existing.has(m.id));
+          return added.length > 0 ? [...prev, ...added] : prev;
+        });
+      } else {
         setChatMessages(mapped);
       }
     } catch {}
@@ -427,25 +449,26 @@ export default function RuangBerduaApp() {
 
   useEffect(() => {
     if (!isSupabaseConfigured || !supabase) return;
-    fetchChatMessages();
+    fetchChatMessages(false);
 
     const chatChannel = supabase
-      .channel("couple_chat_table_realtime")
+      .channel("couple_chat_live_v2", { config: { broadcast: { self: false } } })
+      .on("broadcast", { event: "new_msg" }, ({ payload }: any) => {
+        if (!payload?.msg?.id) return;
+        const incoming: ChatMessage = payload.msg;
+        setChatMessages((prev) => (prev.some((m) => m.id === incoming.id) ? prev : [...prev, incoming]));
+      })
+      .on("broadcast", { event: "del_msg" }, ({ payload }: any) => {
+        if (payload?.id) setChatMessages((prev) => prev.filter((m) => m.id !== payload.id));
+      })
       .on(
         "postgres_changes",
-        { event: "INSERT", schema: "public", table: "chat_messages", filter: `room_code=eq.${ROOM_CODE}` },
+        { event: "INSERT", schema: "public", table: "chat_messages" },
         (payload: any) => {
           const row = payload.new;
-          if (!row?.id) return;
-          const incoming: ChatMessage = {
-            id: row.id,
-            sender: row.sender as PartnerId,
-            text: row.text || "",
-            imageDataUrl: row.image_data_url || undefined,
-            isSticker: Boolean(row.is_sticker),
-            replyTo: row.reply_to || undefined,
-            timeLabel: row.time_label || "",
-          };
+          if (!row?.id || row.room_code !== ROOM_CODE) return;
+          if (row.created_at) lastChatCreatedAtRef.current = row.created_at;
+          const incoming = mapChatRow(row);
           setChatMessages((prev) => (prev.some((m) => m.id === incoming.id) ? prev : [...prev, incoming]));
         }
       )
@@ -459,14 +482,35 @@ export default function RuangBerduaApp() {
       )
       .subscribe();
 
+    chatChannelRef.current = chatChannel;
+
     return () => {
       supabase?.removeChannel(chatChannel);
     };
   }, []);
 
+  // Saat buka tab Chat, langsung tarik pesan terbaru + cek pesan baru tiap 2 detik (0 byte kalau kosong, nol lag!)
+  useEffect(() => {
+    if (tab !== "chat" || !isSupabaseConfigured || !supabase) return;
+    fetchChatMessages(false);
+    const id = setInterval(() => {
+      if (document.visibilityState === "visible") fetchChatMessages(true);
+    }, 2000);
+    return () => clearInterval(id);
+  }, [tab]);
+
   const handleSendChat = async (msg: ChatMessage, sendPush = true) => {
-    // 1. Tampilkan langsung di layar pengirim (0ms delay!)
+    // 1. Tampilkan langsung di layar pengirim (0ms)
     setChatMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]));
+
+    // 2. Broadcast instan ke HP pasangan (<100ms, untuk pesan teks / ringan)
+    if (!msg.imageDataUrl || msg.imageDataUrl.length < 120000) {
+      chatChannelRef.current?.send({
+        type: "broadcast",
+        event: "new_msg",
+        payload: { msg },
+      });
+    }
 
     const targetRole: PartnerId = me === "p1" ? "p2" : "p1";
     const preview = msg.isSticker
@@ -475,23 +519,29 @@ export default function RuangBerduaApp() {
       ? "Mengirim foto"
       : msg.text || "Pesan baru";
 
-    // 2. Simpan 1 baris ringan ke tabel chat_messages (anti-timpa!)
+    // 3. Simpan ke tabel chat_messages di Supabase
     if (isSupabaseConfigured && supabase) {
-      const { error } = await supabase.from("chat_messages").insert({
-        id: msg.id,
-        room_code: ROOM_CODE,
-        sender: msg.sender,
-        text: msg.text || "",
-        image_data_url: msg.imageDataUrl || null,
-        is_sticker: Boolean(msg.isSticker),
-        reply_to: msg.replyTo || null,
-        time_label: msg.timeLabel,
-      });
+      const { data, error } = await supabase
+        .from("chat_messages")
+        .insert({
+          id: msg.id,
+          room_code: ROOM_CODE,
+          sender: msg.sender,
+          text: msg.text || "",
+          image_data_url: msg.imageDataUrl || null,
+          is_sticker: Boolean(msg.isSticker),
+          reply_to: msg.replyTo || null,
+          time_label: msg.timeLabel,
+        })
+        .select("created_at")
+        .single();
+
       if (error) {
         console.error("Insert chat error:", error.message);
         notify(`Gagal kirim chat: ${error.message}`);
         return;
       }
+      if (data?.created_at) lastChatCreatedAtRef.current = data.created_at;
       if (sendPush) {
         sendRemotePush(targetRole, `Pesan dari ${myName}`, preview, "chat");
       }
@@ -500,6 +550,7 @@ export default function RuangBerduaApp() {
 
   const handleDeleteChat = async (id: string) => {
     setChatMessages((prev) => prev.filter((m) => m.id !== id));
+    chatChannelRef.current?.send({ type: "broadcast", event: "del_msg", payload: { id } });
     if (isSupabaseConfigured && supabase) {
       await supabase.from("chat_messages").delete().eq("id", id);
     }
